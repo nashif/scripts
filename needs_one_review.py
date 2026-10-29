@@ -11,6 +11,7 @@ Output is sorted oldest first (by creation date, or last update with --sort upda
 """
 
 import argparse
+import fnmatch
 import json
 import sys
 import urllib.request
@@ -54,6 +55,9 @@ def main():
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--sort", choices=["created", "updated"], default="created",
                         help="timestamp used for oldest-first ordering (default: created)")
+    parser.add_argument("--branch", action="append", default=[],
+                        help="base branch name or glob, e.g. main or 'v4.*-branch' "
+                             "(repeatable; default: all)")
     parser.add_argument("--no-drafts", action="store_true", help="skip draft PRs")
     parser.add_argument("--ci-passing", action="store_true",
                         help="only PRs whose CI passes")
@@ -77,6 +81,8 @@ def main():
         pr_repo, number = key.split("/", 1)
         if pr_repo != repo or not needs_one_more(pr):
             continue
+        if args.branch and not any(fnmatch.fnmatchcase(pr["base"], b) for b in args.branch):
+            continue
         if args.no_drafts and pr.get("draft"):
             continue
         if args.ci_passing and not pr.get("ci_passes"):
@@ -98,9 +104,9 @@ def main():
 
     print(f"{len(selected)} PRs in {org}/{repo} need one more approval "
           f"(oldest {args.sort} first)\n")
-    print(f"{'PR':>6}  {'Age':>5}  {'Created':10}  {'Author':20}  {'Assignees':24}  Title")
+    print(f"{'PR':>6}  {'Age':>5}  {'Created':10}  {'Branch':12}  {'Author':20}  {'Assignees':24}  Title")
     for n, pr in selected:
-        print(f"{n:>6}  {age_days(pr[ts_field]):>4}d  {pr['created_at'][:10]:10}  "
+        print(f"{n:>6}  {age_days(pr[ts_field]):>4}d  {pr['created_at'][:10]:10}  {pr['base'][:12]:12}  "
               f"{pr['author'][:20]:20}  {','.join(pr['assignee_names'])[:24]:24}  "
               f"{pr['title']}")
 
