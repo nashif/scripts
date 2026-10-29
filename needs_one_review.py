@@ -65,7 +65,10 @@ def main():
                         help="GitHub login; hide PRs this user authored or already "
                              "approved (repeatable)")
     parser.add_argument("--limit", type=int, default=0, help="print at most N PRs")
-    parser.add_argument("--json", action="store_true", help="emit JSON instead of a table")
+    output = parser.add_mutually_exclusive_group()
+    output.add_argument("--json", action="store_true", help="emit JSON instead of a table")
+    output.add_argument("-q", "--numbers-only", action="store_true",
+                        help="print only PR numbers, one per line")
     args = parser.parse_args()
 
     metadata = fetch("metadata.json")
@@ -94,6 +97,11 @@ def main():
     selected.sort(key=lambda item: item[1][ts_field])
     if args.limit > 0:
         selected = selected[:args.limit]
+
+    if args.numbers_only:
+        for n, _ in selected:
+            print(n)
+        return
 
     if args.json:
         out = [{"number": n, "url": f"https://github.com/{org}/{repo}/pull/{n}", **pr}
