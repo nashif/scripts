@@ -1,11 +1,14 @@
 #!/usr/bin/env python3
 # Copyright The Zephyr Project Contributors
 # SPDX-License-Identifier: Apache-2.0
-"""List PRs from https://pr-dashboard.zephyrproject.io/ needing one more approval.
+"""List PRs from https://pr-dashboard.zephyrproject.io/ needing attention.
 
-Mirrors the dashboard's "Needs 1 More Approval" table (manifest repo only):
+By default mirrors the dashboard's "Needs 1 More Approval" table (manifest repo only):
   - assignee is also the author: exactly one approval and no change requests
   - otherwise: the assignee approved, nobody else did, and no change requests
+
+With --unassigned, mirrors the "Unassigned" table instead: non-draft PRs without
+an assignee.
 
 Output is sorted oldest first (by creation date, or last update with --sort updated).
 """
@@ -31,14 +34,18 @@ def needs_one_more(pr):
     return pr["assignee_approved"] == 1 and pr["blocked"] == 0 and pr["approved"] == 0
 
 
-def hidden_for(key, pr, users, me):
+def is_unassigned(pr):
+    return not pr["assignee_names"] and not pr["draft"]
+
+
+def hidden_for(key, pr, users, me, check_assignee):
     """Dashboard's 'hide no-op PRs' filter for the given user(s)."""
     if pr["author"] in me:
         return True
     if any(key in users.get(name, {}).get("approved", []) for name in me):
         return True
     # Still waiting on an assignee approval that someone else must give
-    if pr["assignee_approved"] == 0:
+    if check_assignee and pr["assignee_approved"] == 0:
         pending = [n for n in pr["assignee_names"] if n != pr["author"]]
         if pending and not any(n in me for n in pending):
             return True
@@ -53,6 +60,9 @@ def age_days(ts):
 def main():
     parser = argparse.ArgumentParser(description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--unassigned", action="store_true",
+                        help="list unassigned non-draft PRs instead of PRs needing one "
+                             "more approval")
     parser.add_argument("--sort", choices=["created", "updated"], default="created",
                         help="timestamp used for oldest-first ordering (default: created)")
     parser.add_argument("--branch", action="append", default=[],
@@ -79,10 +89,15 @@ def main():
     repo = metadata["manifest_repo"]
     ts_field = f"{args.sort}_at"
 
+    if args.unassigned:
+        wanted, what = is_unassigned, "are unassigned"
+    else:
+        wanted, what = needs_one_more, "need one more approval"
+
     selected = []
     for key, pr in prs.items():
         pr_repo, number = key.split("/", 1)
-        if pr_repo != repo or not needs_one_more(pr):
+        if pr_repo != repo or not wanted(pr):
             continue
         if args.branch and not any(fnmatch.fnmatchcase(pr["base"], b) for b in args.branch):
             continue
@@ -90,7 +105,7 @@ def main():
             continue
         if args.ci_passing and not pr.get("ci_passes"):
             continue
-        if args.user and hidden_for(key, pr, users, args.user):
+        if args.user and hidden_for(key, pr, users, args.user, not args.unassigned):
             continue
         selected.append((int(number), pr))
 
@@ -110,7 +125,7 @@ def main():
         print()
         return
 
-    print(f"{len(selected)} PRs in {org}/{repo} need one more approval "
+    print(f"{len(selected)} PRs in {org}/{repo} {what} "
           f"(oldest {args.sort} first)\n")
     print(f"{'PR':>6}  {'Age':>5}  {'Created':10}  {'Branch':12}  {'Author':20}  {'Assignees':24}  Title")
     for n, pr in selected:
