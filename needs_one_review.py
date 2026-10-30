@@ -69,6 +69,8 @@ def main():
                         help="base branch name or glob, e.g. main or 'v4.*-branch' "
                              "(repeatable; default: all)")
     parser.add_argument("--no-drafts", action="store_true", help="skip draft PRs")
+    parser.add_argument("--mergeable", action="store_true",
+                        help="only PRs GitHub reports as mergeable")
     parser.add_argument("--ci-passing", action="store_true",
                         help="only PRs whose CI passes")
     parser.add_argument("--user", action="append", default=[],
@@ -102,6 +104,8 @@ def main():
         if args.branch and not any(fnmatch.fnmatchcase(pr["base"], b) for b in args.branch):
             continue
         if args.no_drafts and pr.get("draft"):
+            continue
+        if args.mergeable and not pr.get("mergeable"):
             continue
         if args.ci_passing and not pr.get("ci_passes"):
             continue
