@@ -8,7 +8,7 @@ By default mirrors the dashboard's "Needs 1 More Approval" table (manifest repo 
   - otherwise: the assignee approved, nobody else did, and no change requests
 
 With --unassigned, mirrors the "Unassigned" table instead: non-draft PRs without
-an assignee.
+an assignee. With --assignee, lists all PRs assigned to the given user(s).
 
 Output is sorted oldest first (by creation date, or last update with --sort updated).
 """
@@ -38,6 +38,11 @@ def is_unassigned(pr):
     return not pr["assignee_names"] and not pr["draft"]
 
 
+def assignee_logins(pr):
+    """Assignee names without the '+' (approved) / '-' (changes requested) prefix."""
+    return {n.lstrip("+-").lower() for n in pr["assignee_names"]}
+
+
 def hidden_for(key, pr, users, me, check_assignee):
     """Dashboard's 'hide no-op PRs' filter for the given user(s)."""
     if pr["author"] in me:
@@ -60,9 +65,13 @@ def age_days(ts):
 def main():
     parser = argparse.ArgumentParser(description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--unassigned", action="store_true",
-                        help="list unassigned non-draft PRs instead of PRs needing one "
-                             "more approval")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--unassigned", action="store_true",
+                      help="list unassigned non-draft PRs instead of PRs needing one "
+                           "more approval")
+    mode.add_argument("--assignee", action="append", default=[], metavar="LOGIN",
+                      help="list all PRs assigned to this user instead of PRs needing "
+                           "one more approval (repeatable)")
     parser.add_argument("--sort", choices=["created", "updated"], default="created",
                         help="timestamp used for oldest-first ordering (default: created)")
     parser.add_argument("--branch", action="append", default=[],
@@ -93,6 +102,12 @@ def main():
 
     if args.unassigned:
         wanted, what = is_unassigned, "are unassigned"
+    elif args.assignee:
+        logins = {a.lower() for a in args.assignee}
+
+        def wanted(pr):
+            return not assignee_logins(pr).isdisjoint(logins)
+        what = f"are assigned to {', '.join(args.assignee)}"
     else:
         wanted, what = needs_one_more, "need one more approval"
 
@@ -109,7 +124,8 @@ def main():
             continue
         if args.ci_passing and not pr.get("ci_passes"):
             continue
-        if args.user and hidden_for(key, pr, users, args.user, not args.unassigned):
+        if args.user and hidden_for(key, pr, users, args.user,
+                                    not (args.unassigned or args.assignee)):
             continue
         selected.append((int(number), pr))
 
