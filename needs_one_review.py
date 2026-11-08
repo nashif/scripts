@@ -10,17 +10,25 @@ By default mirrors the dashboard's "Needs 1 More Approval" table (manifest repo 
 With --unassigned, mirrors the "Unassigned" table instead: non-draft PRs without
 an assignee. With --assignee, lists all PRs assigned to the given user(s).
 
+--no-reviews keeps only PRs nobody but the author has reviewed or commented on.
+Without --unassigned or --assignee it applies to all PRs. The dashboard data does
+not record every review comment, so candidates are confirmed through the GitHub
+GraphQL API, which needs an authenticated gh CLI.
+
 Output is sorted oldest first (by creation date, or last update with --sort updated).
 """
 
 import argparse
 import fnmatch
 import json
+import subprocess
 import sys
 import urllib.request
 from datetime import datetime, timezone
 
 BASE_URL = "https://pr-dashboard.zephyrproject.io"
+GRAPHQL_BATCH = 50
+ACTIVITY_LISTS = ("approved", "previously_approved", "blocking", "commented")
 
 
 def fetch(name):
@@ -57,6 +65,44 @@ def hidden_for(key, pr, users, me, check_assignee):
     return False
 
 
+def touched_by_others(key, pr, users):
+    """True if the dashboard data records a review or comment by someone but the author."""
+    if pr["approved"] or pr["blocked"] or pr["assignee_approved"]:
+        return True
+    return any(name != pr["author"] and key in v.get(lst, [])
+               for name, v in users.items() for lst in ACTIVITY_LISTS)
+
+
+def github_untouched(org, repo, candidates):
+    """Yield (number, pr) from candidates that have no review or comment on GitHub from
+    anyone but the author or a bot, preserving order."""
+    fields = ("author { login } "
+              "reviews(first: 100) { nodes { author { __typename login } } } "
+              "comments(first: 100) { nodes { author { __typename login } } }")
+    for i in range(0, len(candidates), GRAPHQL_BATCH):
+        batch = candidates[i:i + GRAPHQL_BATCH]
+        body = " ".join(f"pr{n}: pullRequest(number: {n}) {{ {fields} }}" for n, _ in batch)
+        query = f'query {{ repository(owner: "{org}", name: "{repo}") {{ {body} }} }}'
+        try:
+            res = subprocess.run(["gh", "api", "graphql", "-f", f"query={query}"],
+                                 capture_output=True, text=True, check=True)
+        except FileNotFoundError:
+            sys.exit("--no-reviews needs the gh CLI (https://cli.github.com/)")
+        except subprocess.CalledProcessError as e:
+            sys.exit(f"gh api graphql failed: {e.stderr.strip()}")
+        data = json.loads(res.stdout)["data"]["repository"]
+        for n, pr in batch:
+            node = data.get(f"pr{n}")
+            if node is None:
+                continue
+            author = (node["author"] or {}).get("login")
+            others = [a for item in node["reviews"]["nodes"] + node["comments"]["nodes"]
+                      if (a := item["author"]) and a["__typename"] != "Bot"
+                      and a["login"] != author]
+            if not others:
+                yield n, pr
+
+
 def age_days(ts):
     dt = datetime.fromisoformat(ts.replace("Z", "+00:00"))
     return (datetime.now(timezone.utc) - dt).days
@@ -72,6 +118,9 @@ def main():
     mode.add_argument("--assignee", action="append", default=[], metavar="LOGIN",
                       help="list all PRs assigned to this user instead of PRs needing "
                            "one more approval (repeatable)")
+    parser.add_argument("--no-reviews", action="store_true",
+                        help="only PRs with no reviews or comments from anyone but the "
+                             "author (bots ignored; queries GitHub through gh)")
     parser.add_argument("--sort", choices=["created", "updated"], default="created",
                         help="timestamp used for oldest-first ordering (default: created)")
     parser.add_argument("--branch", action="append", default=[],
@@ -94,7 +143,7 @@ def main():
 
     metadata = fetch("metadata.json")
     prs = fetch("prs.json")
-    users = fetch("users.json") if args.user else {}
+    users = fetch("users.json") if args.user or args.no_reviews else {}
 
     org = metadata["org"]
     repo = metadata["manifest_repo"]
@@ -108,8 +157,12 @@ def main():
         def wanted(pr):
             return not assignee_logins(pr).isdisjoint(logins)
         what = f"are assigned to {', '.join(args.assignee)}"
+    elif args.no_reviews:
+        wanted, what = (lambda pr: True), "are open"
     else:
         wanted, what = needs_one_more, "need one more approval"
+    if args.no_reviews:
+        what += " with no reviews or comments"
 
     selected = []
     for key, pr in prs.items():
@@ -127,9 +180,18 @@ def main():
         if args.user and hidden_for(key, pr, users, args.user,
                                     not (args.unassigned or args.assignee)):
             continue
+        if args.no_reviews and touched_by_others(key, pr, users):
+            continue
         selected.append((int(number), pr))
 
     selected.sort(key=lambda item: item[1][ts_field])
+    if args.no_reviews:
+        confirmed = []
+        for item in github_untouched(org, repo, selected):
+            confirmed.append(item)
+            if len(confirmed) == args.limit:
+                break
+        selected = confirmed
     if args.limit > 0:
         selected = selected[:args.limit]
 
