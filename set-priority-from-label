@@ -17,8 +17,8 @@ prints what would be done.
 
 Issues are skipped when:
   - the field already has the value of the label
-  - the field has a different value than the label (use --overwrite to make
-    the label win)
+  - the field is already set, to whatever value: only issues without the
+    Priority field are processed
   - the issue carries more than one priority label (reported, fix by hand)
 
 The script is idempotent, so an interrupted run can simply be started again.
@@ -259,9 +259,6 @@ def main():
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--apply", action="store_true",
                     help="really set the field (default: dry run)")
-    ap.add_argument("--overwrite", action="store_true",
-                    help="also set the field when it already has a different value "
-                         "than the label")
     ap.add_argument("-s", "--state", choices=["all", "open", "closed"], default="all",
                     help="which issues to go over (default: %(default)s)")
     ap.add_argument("-i", "--issue", type=int, action="append", metavar="NUMBER",
@@ -349,10 +346,8 @@ def main():
             if current == option:
                 count["already"] += 1
                 continue
-            if current and not args.overwrite:
-                count["differs"] += 1
-                print(f"#{num}: skipped, field is {current} but label says {option} "
-                      f"(--overwrite to change)", file=sys.stderr)
+            if current:
+                count["differs"] += 1       # has the field already: leave it alone
                 continue
             if not issue["viewerCanSetFields"]:
                 count["denied"] += 1
@@ -374,7 +369,7 @@ def main():
         aborted = True
 
     skipped = [f"{count[k]} {what}" for k, what in (
-        ("already", "already set"), ("differs", "set to a different value"),
+        ("already", "already set"), ("differs", "set to a value other than the label"),
         ("ambiguous", "with several priority labels"),
         ("unknown", "with an unknown priority"), ("denied", "not permitted"),
         ("wrongtype", f"not of type {issue_type}"))
