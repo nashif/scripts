@@ -21,7 +21,9 @@ Issues are skipped when:
     Priority field are processed
   - the issue carries more than one priority label (reported, fix by hand)
 
-The script is idempotent, so an interrupted run can simply be started again.
+Only issues that still lack the field are fetched (GitHub's "no:field.Priority"
+search), so an interrupted run can simply be started again and picks up where
+it stopped.
 
 Examples:
     # See what would change
@@ -92,16 +94,10 @@ ISSUE_FIELDS = """
 """
 
 ISSUES_QUERY = """
-query($owner: String!, $name: String!, $labels: [String!], $states: [IssueState!],
-      $type: String!, $after: String) {
-  repository(owner: $owner, name: $name) {
-    issues(first: 100, labels: $labels, states: $states, after: $after,
-           filterBy: {type: $type},
-           orderBy: {field: CREATED_AT, direction: ASC}) {
-      totalCount
-      pageInfo { hasNextPage endCursor }
-      nodes { %s }
-    }
+query($search: String!) {
+  search(type: ISSUE_ADVANCED, first: 100, query: $search) {
+    issueCount
+    nodes { ... on Issue { createdAt %s } }
   }
 }
 """ % ISSUE_FIELDS
@@ -203,17 +199,35 @@ def find_field(owner, name, issue_type):
              f"and the GH_TOKEN / GITHUB_TOKEN environment variables")
 
 
-def fetch_labelled(owner, name, labels, states, issue_type):
-    after = None
+def fetch_labelled(repo, labels, state, issue_type):
+    """Yield the issues of the given type that carry one of the labels and have
+    no Priority field, oldest first.
+
+    GitHub's search does the filtering (no:field.<name>, as on the web UI), so
+    only issues that still need the field are fetched. A search returns at
+    most 1000 results and the result changes while fields are being set, so
+    instead of paging, each query starts at the creation date the previous one
+    ended at.
+    """
+    base = (f'repo:{repo} is:issue type:"{issue_type}" no:field.{FIELD_NAME} '
+            + "label:" + ",".join(f'"{lbl}"' for lbl in labels)
+            + ("" if state == "all" else f" is:{state}")
+            + " sort:created-asc")
+    seen = set()
+    since = None
     while True:
-        data = graphql(ISSUES_QUERY, {"owner": owner, "name": name, "labels": labels,
-                                      "states": states, "type": issue_type,
-                                      "after": after})
-        conn = data["repository"]["issues"]
-        yield from conn["nodes"]
-        if not conn["pageInfo"]["hasNextPage"]:
+        query = base + (f" created:>={since}" if since else "")
+        conn = graphql(ISSUES_QUERY, {"search": query})["search"]
+        if since is None:
+            print(f"{conn['issueCount']} {issue_type} issues with a priority label "
+                  f"and no {FIELD_NAME} field", file=sys.stderr)
+        fresh = [n for n in conn["nodes"] if n and n.get("number") not in seen]
+        if not fresh:
             return
-        after = conn["pageInfo"]["endCursor"]
+        for node in fresh:
+            seen.add(node["number"])
+            yield node
+        since = fresh[-1]["createdAt"]
 
 
 def fetch_numbers(owner, name, numbers):
@@ -283,12 +297,11 @@ def main():
     except GraphQLError as e:
         sys.exit(f"error: {e}")
     labels = [f"{LABEL_PREFIX} {opt}" for opt in options]
-    states = {"all": ["OPEN", "CLOSED"], "open": ["OPEN"], "closed": ["CLOSED"]}[args.state]
 
     if args.issue:
         issues = fetch_numbers(owner, name, args.issue)
     else:
-        issues = fetch_labelled(owner, name, labels, states, issue_type)
+        issues = fetch_labelled(args.repo, labels, args.state, issue_type)
 
     count = dict.fromkeys(("seen", "set", "already", "differs", "ambiguous",
                            "unknown", "denied", "wrongtype", "failed"), 0)
