@@ -1,0 +1,394 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
+"""
+Set the "Priority" issue field from the existing "priority: <prio>" label.
+
+Goes over every issue of type Bug, open and closed, that carries a priority
+label and sets the organization's "Priority" issue field to the matching option
+("priority: high" -> High, ...). Labels are left untouched.
+
+GitHub throttles writes much harder than reads (secondary rate limits), so the
+field is set one issue at a time at a steady pace (--delay) instead of in
+bursts. When GitHub still asks to slow down, the script waits for as long as it
+is told to and carries on, so it can be left running unattended.
+
+Nothing is changed unless --apply is given; the default is a dry run that
+prints what would be done.
+
+Issues are skipped when:
+  - the field already has the value of the label
+  - the field has a different value than the label (use --overwrite to make
+    the label win)
+  - the issue carries more than one priority label (reported, fix by hand)
+
+The script is idempotent, so an interrupted run can simply be started again.
+
+Examples:
+    # See what would change
+    ./set-priority-from-label
+
+    # Do it
+    ./set-priority-from-label --apply
+
+    # Try on a few issues first
+    ./set-priority-from-label --apply --limit 10
+    ./set-priority-from-label --apply --issue 1602 --issue 1604
+
+    # Open issues only
+    ./set-priority-from-label --state open --apply
+
+Authentication: uses the `gh` CLI (gh auth login).
+"""
+
+import argparse
+import json
+import subprocess
+import sys
+import time
+
+REPO = "zephyrproject-rtos/zephyr"
+FIELD_NAME = "Priority"
+LABEL_PREFIX = "priority:"
+ISSUE_TYPE = "Bug"
+DELAY = 1.0           # seconds between two writes
+MAX_RETRIES = 8
+
+FIELD_QUERY = """
+query($owner: String!, $name: String!) {
+  viewer { login }
+  repository(owner: $owner, name: $name) {
+    viewerCanSeeIssueFields
+    issueTypes(first: 50) { nodes { name } }
+    issueFields(first: 100) {
+      totalCount
+      nodes {
+        __typename
+        ... on IssueFieldSingleSelect { id name options { id name } }
+        ... on IssueFieldMultiSelect { name }
+        ... on IssueFieldText { name }
+        ... on IssueFieldNumber { name }
+        ... on IssueFieldDate { name }
+      }
+    }
+  }
+}
+"""
+
+ISSUE_FIELDS = """
+        id
+        number
+        state
+        issueType { name }
+        viewerCanSetFields
+        labels(first: 100) { nodes { name } }
+        issueFieldValues(first: 50) {
+          nodes {
+            ... on IssueFieldSingleSelectValue {
+              name
+              field { ... on IssueFieldSingleSelect { name } }
+            }
+          }
+        }
+"""
+
+ISSUES_QUERY = """
+query($owner: String!, $name: String!, $labels: [String!], $states: [IssueState!],
+      $type: String!, $after: String) {
+  repository(owner: $owner, name: $name) {
+    issues(first: 100, labels: $labels, states: $states, after: $after,
+           filterBy: {type: $type},
+           orderBy: {field: CREATED_AT, direction: ASC}) {
+      totalCount
+      pageInfo { hasNextPage endCursor }
+      nodes { %s }
+    }
+  }
+}
+""" % ISSUE_FIELDS
+
+ONE_ISSUE_QUERY = """
+query($owner: String!, $name: String!, $number: Int!) {
+  repository(owner: $owner, name: $name) {
+    issue(number: $number) { %s }
+  }
+}
+""" % ISSUE_FIELDS
+
+
+class GraphQLError(Exception):
+    pass
+
+
+def graphql_once(query, variables):
+    """Returns (data, errors, response headers, raw error text)."""
+    body = json.dumps({"query": query, "variables": variables})
+    try:
+        r = subprocess.run(["gh", "api", "graphql", "-i", "--input", "-"],
+                           input=body, capture_output=True, text=True)
+    except FileNotFoundError:
+        sys.exit("error: the 'gh' CLI is required (https://cli.github.com)")
+    head, _, payload = r.stdout.replace("\r\n", "\n").partition("\n\n")
+    headers = {}
+    for line in head.splitlines()[1:]:
+        key, _, val = line.partition(":")
+        headers[key.strip().lower()] = val.strip()
+    stderr = (r.stderr or "").strip()
+    try:
+        reply = json.loads(payload)
+    except ValueError:
+        return None, [{"message": stderr or payload.strip() or "no reply from gh"}], \
+            headers, stderr
+    errors = reply.get("errors") or []
+    if not errors and reply.get("message"):         # REST style error body
+        errors = [{"message": reply["message"]}]
+    return reply.get("data"), errors, headers, stderr
+
+
+def wait_time(errors, headers, stderr, attempt):
+    """Seconds to wait before trying again, or None if the error is not transient."""
+    text = (json.dumps(errors) + stderr).lower()
+    if headers.get("retry-after", "").isdigit():
+        return int(headers["retry-after"]) + 1
+    if "rate limit" in text or "rate_limit" in text or "abuse" in text:
+        if headers.get("x-ratelimit-remaining") == "0" and "secondary" not in text:
+            # hourly budget used up: wait for the reset
+            return max(int(headers.get("x-ratelimit-reset", 0)) - time.time(), 0) + 5
+        return min(60 * 2 ** attempt, 1800)         # secondary limit, no hint given
+    if any(s in text for s in ("timeout", "timed out", "502", "503", "504",
+                               "something went wrong", "connection", "eof")):
+        return min(10 * 2 ** attempt, 300)
+    return None
+
+
+def graphql(query, variables):
+    """Run a query, waiting and retrying on rate limits and server hiccups."""
+    for attempt in range(MAX_RETRIES):
+        data, errors, headers, stderr = graphql_once(query, variables)
+        if not errors and data is not None:
+            return data
+        msg = "; ".join(e.get("message", str(e)) for e in errors) or stderr
+        delay = wait_time(errors, headers, stderr, attempt)
+        if delay is None or attempt == MAX_RETRIES - 1:
+            raise GraphQLError(msg)
+        until = time.strftime("%H:%M:%S", time.localtime(time.time() + delay))
+        print(f"  GitHub: {msg}\n  waiting {int(delay)}s, until {until} ...",
+              file=sys.stderr)
+        time.sleep(delay)
+
+
+def find_field(owner, name, issue_type):
+    """Return (field id, {lowercase option name: (option id, option name)},
+    issue type as GitHub spells it)."""
+    data = graphql(FIELD_QUERY, {"owner": owner, "name": name})
+    repo = data["repository"]
+    types = [t["name"] for t in (repo["issueTypes"] or {}).get("nodes", [])]
+    match = [t for t in types if t.lower() == issue_type.lower()]
+    if not match:
+        sys.exit(f"error: {owner}/{name} has no issue type '{issue_type}' "
+                 f"(available: {', '.join(types) or 'none'})")
+    fields = [f for f in repo["issueFields"]["nodes"] if f]
+    for field in fields:
+        if (field["__typename"] == "IssueFieldSingleSelect"
+                and field["name"].lower() == FIELD_NAME.lower()):
+            return field["id"], {o["name"].lower(): (o["id"], o["name"])
+                                 for o in field["options"]}, match[0]
+    seen = ", ".join(f"{f.get('name', '?')} ({f['__typename']})" for f in fields)
+    sys.exit(f"error: {owner}/{name} has no single-select issue field named "
+             f"'{FIELD_NAME}'\n"
+             f"  authenticated as: {data['viewer']['login']}\n"
+             f"  may see issue fields: {repo['viewerCanSeeIssueFields']}\n"
+             f"  fields GitHub returned: {seen or 'none'} "
+             f"(total {repo['issueFields']['totalCount']})\n"
+             f"  if this is not the account/token you expect, check 'gh auth status' "
+             f"and the GH_TOKEN / GITHUB_TOKEN environment variables")
+
+
+def fetch_labelled(owner, name, labels, states, issue_type):
+    after = None
+    while True:
+        data = graphql(ISSUES_QUERY, {"owner": owner, "name": name, "labels": labels,
+                                      "states": states, "type": issue_type,
+                                      "after": after})
+        conn = data["repository"]["issues"]
+        yield from conn["nodes"]
+        if not conn["pageInfo"]["hasNextPage"]:
+            return
+        after = conn["pageInfo"]["endCursor"]
+
+
+def fetch_numbers(owner, name, numbers):
+    for number in numbers:
+        try:
+            data = graphql(ONE_ISSUE_QUERY,
+                           {"owner": owner, "name": name, "number": number})
+        except GraphQLError as e:
+            print(f"#{number}: skipped, {e}", file=sys.stderr)
+            continue
+        yield data["repository"]["issue"]
+
+
+def label_priorities(issue):
+    return sorted({lbl["name"][len(LABEL_PREFIX):].strip().lower()
+                   for lbl in issue["labels"]["nodes"]
+                   if lbl["name"].lower().startswith(LABEL_PREFIX)})
+
+
+def field_priority(issue):
+    for val in issue["issueFieldValues"]["nodes"]:
+        if val and (val.get("field") or {}).get("name") == FIELD_NAME:
+            return val["name"]
+    return None
+
+
+SET_MUTATION = """
+mutation($issue: ID!, $field: ID!, $option: ID!) {
+  setIssueFieldValue(input: {issueId: $issue, issueFields:
+                             [{fieldId: $field, singleSelectOptionId: $option}]}) {
+    issue { number }
+  }
+}
+"""
+
+
+def set_field(issue_id, field_id, option_id):
+    graphql(SET_MUTATION, {"issue": issue_id, "field": field_id, "option": option_id})
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--apply", action="store_true",
+                    help="really set the field (default: dry run)")
+    ap.add_argument("--overwrite", action="store_true",
+                    help="also set the field when it already has a different value "
+                         "than the label")
+    ap.add_argument("-s", "--state", choices=["all", "open", "closed"], default="all",
+                    help="which issues to go over (default: %(default)s)")
+    ap.add_argument("-i", "--issue", type=int, action="append", metavar="NUMBER",
+                    help="only handle this issue; may be given more than once")
+    ap.add_argument("-n", "--limit", type=int, metavar="N",
+                    help="stop after N issues that need a change")
+    ap.add_argument("-q", "--quiet", action="store_true",
+                    help="do not print a line per issue")
+    ap.add_argument("-t", "--type", default=ISSUE_TYPE,
+                    help="issue type to handle (default: %(default)s)")
+    ap.add_argument("--delay", type=float, default=DELAY, metavar="SECONDS",
+                    help="pause between two writes (default: %(default)s)")
+    ap.add_argument("--repo", default=REPO, help="repository (default: %(default)s)")
+    args = ap.parse_args()
+
+    owner, _, name = args.repo.partition("/")
+    if not name:
+        sys.exit(f"error: --repo must be OWNER/NAME, got '{args.repo}'")
+
+    try:
+        field_id, options, issue_type = find_field(owner, name, args.type)
+    except GraphQLError as e:
+        sys.exit(f"error: {e}")
+    labels = [f"{LABEL_PREFIX} {opt}" for opt in options]
+    states = {"all": ["OPEN", "CLOSED"], "open": ["OPEN"], "closed": ["CLOSED"]}[args.state]
+
+    if args.issue:
+        issues = fetch_numbers(owner, name, args.issue)
+    else:
+        issues = fetch_labelled(owner, name, labels, states, issue_type)
+
+    count = dict.fromkeys(("seen", "set", "already", "differs", "ambiguous",
+                           "unknown", "denied", "wrongtype", "failed"), 0)
+    verb = "set" if args.apply else "would set"
+    aborted = False
+    started = time.time()
+    last_write = 0.0
+
+    def change(issue, option_id, option):
+        nonlocal last_write
+        num = issue["number"]
+        if args.apply:
+            time.sleep(max(0.0, last_write + args.delay - time.time()))
+            try:
+                set_field(issue["id"], field_id, option_id)
+            except GraphQLError as e:
+                count["failed"] += 1
+                print(f"#{num}: FAILED: {e}", file=sys.stderr)
+                return
+            finally:
+                last_write = time.time()
+        count["set"] += 1
+        if not args.quiet:
+            print(f"#{num}: {verb} {FIELD_NAME} to {option}", flush=True)
+        elif args.apply and count["set"] % 100 == 0:
+            rate = count["set"] / (time.time() - started) * 3600
+            print(f"  {count['set']} set, {count['seen']} checked, "
+                  f"{rate:.0f} per hour ...", file=sys.stderr)
+
+    try:
+        for issue in issues:
+            if issue is None:
+                continue
+            count["seen"] += 1
+            num = issue["number"]
+            prios = label_priorities(issue)
+            current = field_priority(issue)
+            if not prios:
+                continue                    # only reachable with --issue
+            if (issue.get("issueType") or {}).get("name") != issue_type:
+                count["wrongtype"] += 1     # only reachable with --issue
+                print(f"#{num}: skipped, not of type {issue_type}", file=sys.stderr)
+                continue
+            if len(prios) > 1:
+                count["ambiguous"] += 1
+                print(f"#{num}: skipped, several priority labels: {', '.join(prios)}",
+                      file=sys.stderr)
+                continue
+            if prios[0] not in options:
+                count["unknown"] += 1
+                print(f"#{num}: skipped, no '{prios[0]}' option in the {FIELD_NAME} field",
+                      file=sys.stderr)
+                continue
+            option_id, option = options[prios[0]]
+            if current == option:
+                count["already"] += 1
+                continue
+            if current and not args.overwrite:
+                count["differs"] += 1
+                print(f"#{num}: skipped, field is {current} but label says {option} "
+                      f"(--overwrite to change)", file=sys.stderr)
+                continue
+            if not issue["viewerCanSetFields"]:
+                count["denied"] += 1
+                print(f"#{num}: skipped, you may not set fields on this issue",
+                      file=sys.stderr)
+                continue
+            change(issue, option_id, option)
+            if count["failed"] >= 10:
+                print("error: too many failures, giving up", file=sys.stderr)
+                aborted = True
+                break
+            if args.limit and count["set"] + count["failed"] >= args.limit:
+                break
+    except GraphQLError as e:           # listing the issues failed
+        print(f"error: {e}", file=sys.stderr)
+        aborted = True
+    except KeyboardInterrupt:
+        print("interrupted", file=sys.stderr)
+        aborted = True
+
+    skipped = [f"{count[k]} {what}" for k, what in (
+        ("already", "already set"), ("differs", "set to a different value"),
+        ("ambiguous", "with several priority labels"),
+        ("unknown", "with an unknown priority"), ("denied", "not permitted"),
+        ("wrongtype", f"not of type {issue_type}"))
+        if count[k]]
+    print(f"{count['seen']} {issue_type} issues checked: {verb} {FIELD_NAME} on {count['set']}"
+          + (f"; skipped {', '.join(skipped)}" if skipped else "")
+          + (f"; {count['failed']} FAILED" if count["failed"] else "")
+          + ("; stopped early, run again to continue" if aborted else ""),
+          file=sys.stderr)
+    if not args.apply and count["set"]:
+        print("dry run, nothing was changed; use --apply to set the field",
+              file=sys.stderr)
+    sys.exit(1 if count["failed"] or aborted else 0)
+
+
+if __name__ == "__main__":
+    main()

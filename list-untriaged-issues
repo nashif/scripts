@@ -1,0 +1,205 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
+"""
+List open issues of a given type (Bug by default) that still need triage:
+those with no priority and/or no assignee.
+
+An issue has a priority when either the "Priority" issue field is set or it
+carries a "priority: <prio>" label.
+
+Examples:
+    # Open bugs missing a priority or an assignee
+    ./list-untriaged-issues
+
+    # Only bugs with no priority, as bare issue numbers for another script
+    ./list-untriaged-issues --missing priority --format numbers
+
+    # Feed a triage script
+    ./list-untriaged-issues --format numbers | xargs -n1 ./triage --issue
+    ./list-untriaged-issues --format json | ./triage --from-json -
+
+    # Another issue type
+    ./list-untriaged-issues --type Enhancement
+
+Authentication: uses the `gh` CLI (gh auth login).
+"""
+
+import argparse
+import json
+import os
+import shutil
+import subprocess
+import sys
+
+REPO = "zephyrproject-rtos/zephyr"
+FIELD_NAME = "Priority"
+LABEL_PREFIX = "priority:"
+
+QUERY = """
+query($owner: String!, $name: String!, $type: String!, $after: String) {
+  repository(owner: $owner, name: $name) {
+    issueTypes(first: 50) { nodes { name } }
+    issues(first: 100, states: OPEN, filterBy: {type: $type}, after: $after,
+           orderBy: {field: CREATED_AT, direction: DESC}) {
+      pageInfo { hasNextPage endCursor }
+      nodes {
+        number
+        title
+        url
+        createdAt
+        updatedAt
+        author { login }
+        assignees(first: 20) { nodes { login } }
+        labels(first: 100) { nodes { name } }
+        issueFieldValues(first: 20) {
+          nodes {
+            ... on IssueFieldSingleSelectValue {
+              name
+              field { ... on IssueFieldSingleSelect { name } }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+"""
+
+
+def graphql(query, variables):
+    cmd = ["gh", "api", "graphql", "-f", f"query={query}"]
+    for key, val in variables.items():
+        if val is not None:
+            cmd += ["-f", f"{key}={val}"]
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True)
+    except FileNotFoundError:
+        sys.exit("error: the 'gh' CLI is required (https://cli.github.com)")
+    if r.returncode != 0:
+        sys.exit(f"error: gh api graphql failed: {(r.stderr or r.stdout).strip()}")
+    return json.loads(r.stdout)["data"]
+
+
+def fetch_issues(repo, issue_type):
+    owner, _, name = repo.partition("/")
+    if not name:
+        sys.exit(f"error: --repo must be OWNER/NAME, got '{repo}'")
+    after = None
+    checked_type = False
+    while True:
+        data = graphql(QUERY, {"owner": owner, "name": name, "type": issue_type, "after": after})
+        repo_data = data["repository"]
+        if not checked_type:
+            types = [t["name"] for t in (repo_data["issueTypes"] or {}).get("nodes", [])]
+            match = [t for t in types if t.lower() == issue_type.lower()]
+            if not match:
+                sys.exit(f"error: {repo} has no issue type '{issue_type}' "
+                         f"(available: {', '.join(types) or 'none'})")
+            checked_type = True
+            if match[0] != issue_type:      # fix up case and start over
+                issue_type = match[0]
+                continue
+        conn = repo_data["issues"]
+        yield from conn["nodes"]
+        if not conn["pageInfo"]["hasNextPage"]:
+            return
+        after = conn["pageInfo"]["endCursor"]
+
+
+def priority_of(issue):
+    """Priority from the issue field, else from a 'priority: x' label, else None."""
+    for val in issue["issueFieldValues"]["nodes"]:
+        if val and (val.get("field") or {}).get("name") == FIELD_NAME:
+            return val["name"]
+    for lbl in issue["labels"]["nodes"]:
+        if lbl["name"].lower().startswith(LABEL_PREFIX):
+            return lbl["name"][len(LABEL_PREFIX):].strip()
+    return None
+
+
+def simplify(issue):
+    assignees = [a["login"] for a in issue["assignees"]["nodes"]]
+    priority = priority_of(issue)
+    missing = [what for what, have in (("priority", priority), ("assignee", assignees))
+               if not have]
+    return {
+        "number": issue["number"],
+        "title": issue["title"],
+        "url": issue["url"],
+        "missing": missing,
+        "priority": priority,
+        "assignees": assignees,
+        "labels": [lbl["name"] for lbl in issue["labels"]["nodes"]],
+        "author": (issue.get("author") or {}).get("login"),
+        "created_at": issue["createdAt"],
+        "updated_at": issue["updatedAt"],
+    }
+
+
+def wanted(issue, missing):
+    m = issue["missing"]
+    if missing == "any":
+        return bool(m)
+    if missing == "both":
+        return len(m) == 2
+    return missing in m
+
+
+def print_table(issues):
+    width = shutil.get_terminal_size((120, 24)).columns if sys.stdout.isatty() else 0
+    for i in issues:
+        line = (f"#{i['number']:<7} {i['created_at'][:10]}  "
+                f"{'+'.join(i['missing']):<17} {i['title']}")
+        print(line[:width] if width else line)
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("-t", "--type", default="Bug",
+                    help="issue type to list (default: %(default)s)")
+    ap.add_argument("-m", "--missing", choices=["any", "priority", "assignee", "both"],
+                    default="any",
+                    help="what must be missing: priority, assignee, either one (any), "
+                         "or both (default: %(default)s)")
+    ap.add_argument("-f", "--format", choices=["table", "numbers", "urls", "json"],
+                    default="table", help="output format (default: %(default)s)")
+    ap.add_argument("--repo", default=REPO, help="repository (default: %(default)s)")
+    args = ap.parse_args()
+
+    total = 0
+    issues = []
+    for raw in fetch_issues(args.repo, args.type):
+        total += 1
+        issue = simplify(raw)
+        if wanted(issue, args.missing):
+            issues.append(issue)
+
+    if args.format == "json":
+        json.dump(issues, sys.stdout, indent=2)
+        print()
+    elif args.format == "numbers":
+        for i in issues:
+            print(i["number"])
+    elif args.format == "urls":
+        for i in issues:
+            print(i["url"])
+    else:
+        print_table(issues)
+
+    no_prio = sum("priority" in i["missing"] for i in issues)
+    no_asg = sum("assignee" in i["missing"] for i in issues)
+    #print(f"{len(issues)} of {total} open {args.type} issues listed "
+    #      f"({no_prio} without priority, {no_asg} without assignee)", file=sys.stderr)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+        sys.stdout.flush()
+    except BrokenPipeError:
+        # reader went away (e.g. piped into head); don't complain at exit
+        os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+        sys.exit(0)
+    except KeyboardInterrupt:
+        sys.exit(130)
